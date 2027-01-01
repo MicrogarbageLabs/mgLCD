@@ -33,10 +33,16 @@ the port back to a terminal. Connecting ends whatever was running on that port.
 To try a screen that the board doesn't have, or a certain program, pick it before
 you press Open.
 
+**Character LCDs** are in the same list: 16x2, 20x4 and others, drawn as they
+look. Some programs need pixels and end at once on one; `lcd` is made for them,
+and from `shell` anything that prints will do. They need firmware newer than
+v0.7.0.
+
 F11 outlines what each frame changed. F12 unplugs the keyboard.
 
 `mglcd --port=/dev/ttyACM1 panel` does it all at once, `--size=128x64` asks for
-another screen, and `mglcd --help` has the rest.
+another screen, `--lcd=16x2` for a character LCD (`--lcd=16x2,0` for one whose
+characters can't be redrawn), and `mglcd --help` has the rest.
 
 ## Is this port fast?
 

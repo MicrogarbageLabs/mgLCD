@@ -6,6 +6,9 @@
  * The board says what LCD it has, and the window is that. Its keys go back.
  * Disconnecting gives the port back to a terminal.
  *
+ * That may be a character LCD (gfx/text_lcd.h): lines of text, which are drawn
+ * here as such a display looks, a few pixels to each of its dots.
+ *
  * The window is the main thread's. A connection is a thread of its own,
  * which opens the port, asks, reads, draws on a Display whose backend is the
  * window's lcd.c, and sends the keys.
@@ -26,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { LCD_DOT = 4 };                  /* pixels to a character LCD's dot, if they fit */
 enum { MOST = 640 * 480, CARD_W = 560, CARD_H = 292, FIELD = 120, STATUS = 34, ROW = 30, ITEMS = 24 };
 
 /* ---- what can be picked ---- */
@@ -40,8 +44,14 @@ static Screen g_screens[ITEMS] = {
     { "320 x 240, black and white", 320, 240, GFX_1BIT, 0 },
     { "400 x 240, black and white", 400, 240, GFX_1BIT, 0 },
     { "640 x 480, black and white", 640, 480, GFX_1BIT, 0 },
+    /* A character LCD: columns, rows, and how many characters programs can draw. */
+    { "16 x 2 characters",           16,   2, LINK_TEXT, 8 },
+    { "20 x 4 characters",           20,   4, LINK_TEXT, 8 },
+    { "40 x 2 characters",           40,   2, LINK_TEXT, 8 },
+    { "8 x 1 characters",             8,   1, LINK_TEXT, 8 },
+    { "16 x 2 characters, none to draw", 16, 2, LINK_TEXT, 0 },
 };
-static const char *g_programs[ITEMS] = { "", "menu", "panel", "demo", "keys", "shell", "snake" };
+static const char *g_programs[ITEMS] = { "", "menu", "panel", "demo", "keys", "lcd", "shell", "snake" };
 static SerialInfo  g_ports[ITEMS];
 static SerialInfo  g_given;            /* --port, if it isn't one of those: a link to one, or a pty */
 
@@ -54,8 +64,8 @@ typedef struct {
 } Combo;
 static Combo g_combo[COMBOS] = {
     { "port",    "Serial port",  58, 0, -1, NULL },
-    { "screen",  "Screen",       98, 8,  0, NULL },
-    { "program", "Program",     138, 7,  0, NULL },
+    { "screen",  "Screen",       98, 13,  0, NULL },
+    { "program", "Program",     138, 8,  0, NULL },
 };
 
 /* ---- the window ---- */
@@ -80,6 +90,12 @@ static char         g_path[128];
 static LinkHello    g_hello;
 static DisplayInfo  g_info;            /* the board's screen: written before `connected` is posted */
 static atomic_int   g_ready;           /* `connected` is done: 1, there's a screen; -1, there can't be */
+static bool         g_text;            /* it's a character LCD, this one; g_info is what it's drawn on */
+static TextLcdInfo  g_text_info;
+static TextLcd      g_text_lcd;
+static TextLcdView  g_text_view;
+static int          g_dot;
+static bool         g_dots = true;
 static Display      g_display;
 static uint8_t      g_buffer[2][GFX_BYTES(MOST, 1, 8)];
 static atomic_uint  g_frames, g_bytes; /* since it connected */
@@ -137,6 +153,28 @@ static void type_next(Serial *s, uint32_t now) {
     for (int i = shift ? 0 : 1; i < (shift ? 4 : 3); i++) serial_write(s, packet, link_packet(packet, LINK_KEY, keys[i], 2));
 }
 
+/* What the board's screen is, from its welcome. False: it can't be shown. */
+static bool read_welcome(const LinkReader *r) {
+    int w, h;
+    g_info = (DisplayInfo){ .align_x = 1, .align_y = 1 };
+    g_text = r->type == LINK_TEXT_WELCOME;
+    if (!g_text)
+        return link_read_welcome(r->data, r->bytes, &g_info) && g_info.width >= 16 && g_info.height >= 16 &&
+               g_info.width <= 2048 && g_info.height <= 2048 && (g_info.format == GFX_1BIT || g_info.format == GFX_8BIT) &&
+               (g_info.width + 31) / 32 * 32 * g_info.height <= MOST;
+    if (!link_read_text_welcome(r->data, r->bytes, &g_text_info) ||
+        !text_lcd_init(&g_text_lcd, &g_text_info, &text_lcd_view, &g_text_view)) return false;
+    for (g_dot = LCD_DOT; g_dot; g_dot--) {
+        text_lcd_view_size(&g_text_info, g_dot, &w, &h);
+        if (w <= 2048 && (w + 31) / 32 * 32 * h <= MOST) break;
+    }
+    g_info.width = (uint16_t)w;
+    g_info.height = (uint16_t)h;
+    g_info.format = GFX_8BIT;
+    g_info.grey = 8;
+    return g_dot > 0;
+}
+
 /* Until it's stopped: NULL, or why it couldn't go on. */
 static const char *talk(Serial *s) {
     static uint8_t    in[16384];
@@ -159,13 +197,13 @@ static const char *talk(Serial *s) {
             if (reader.type == LINK_ERROR) {
                 memcpy(why, reader.data, reader.bytes);
                 why[reader.bytes] = 0;
+                /* One from before character LCDs takes it for a strange screen. */
+                if (g_hello.format == LINK_TEXT && strstr(why, "no memory for a screen"))
+                    return "The board's firmware is too old for a character LCD: it needs a newer Microgarbage OS.";
                 return why;
             }
-            if (reader.type == LINK_WELCOME && !welcome) {
-                g_info = (DisplayInfo){ .align_x = 1, .align_y = 1 };
-                if (!link_read_welcome(reader.data, reader.bytes, &g_info) || g_info.width < 16 || g_info.height < 16 ||
-                    g_info.width > 2048 || g_info.height > 2048 || (g_info.format != GFX_1BIT && g_info.format != GFX_8BIT) ||
-                    (g_info.width + 31) / 32 * 32 * g_info.height > MOST) return "The board's screen is one that mgLCD can't show.";
+            if ((reader.type == LINK_WELCOME || reader.type == LINK_TEXT_WELCOME) && !welcome) {
+                if (!read_welcome(&reader)) return "The board's screen is one that mgLCD can't show.";
                 while (hxu_post(g_ui, connected, NULL) != 0) host_platform_sleep_ms(1);
                 while (!atomic_load(&g_ready)) {
                     if (stopping()) return NULL;
@@ -178,7 +216,8 @@ static const char *talk(Serial *s) {
             if (!welcome) continue;        /* from before the hello */
             if (reader.type == LINK_ENDED) return "The program ended.";
             if (reader.type == LINK_SHOW) atomic_fetch_add(&g_frames, 1);
-            while ((r = link_view_packet(&view, reader.type, reader.data, reader.bytes)) == LINK_VIEW_BUSY) {
+            while ((r = g_text ? link_text_packet(&g_text_lcd, reader.type, reader.data, reader.bytes)
+                               : link_view_packet(&view, reader.type, reader.data, reader.bytes)) == LINK_VIEW_BUSY) {
                 if (stopping()) return NULL;
                 host_platform_sleep_ms(1);
             }
@@ -288,7 +327,9 @@ static void disconnect(void) {
 static void connected(hxu *ui, void *arg) {
     (void)arg;
     if (g_state != CONNECTING) return;
-    if (!lcd_start(g_lcd, &g_info) || !display_init(&g_display, &g_info, &lcd_backend, g_lcd, g_buffer[0], g_buffer[1])) {
+    lcd_dots(g_lcd, g_dots && !g_text);    /* a character LCD's are in the picture */
+    if (!lcd_start(g_lcd, &g_info) || !display_init(&g_display, &g_info, &lcd_backend, g_lcd, g_buffer[0], g_buffer[1]) ||
+        (g_text && !text_lcd_view_init(&g_text_view, &g_text_info, &g_display, g_dot))) {
         atomic_store(&g_ready, -1);
         return;
     }
@@ -296,7 +337,9 @@ static void connected(hxu *ui, void *arg) {
     if (g_info.grey) snprintf(kind, sizeof kind, "%u greys", 1u << g_info.grey);
     else             snprintf(kind, sizeof kind, "%s", g_info.format == GFX_8BIT ? "colour" : "black and white");
     size_t n = strlen(g_kind);
-    snprintf(g_kind + n, sizeof g_kind - n, ".  %u x %u, %s", (unsigned)g_info.width, (unsigned)g_info.height, kind);
+    if (g_text) snprintf(g_kind + n, sizeof g_kind - n, ".  %u x %u characters, %u to draw", (unsigned)g_text_info.cols,
+                         (unsigned)g_text_info.rows, (unsigned)g_text_info.glyphs);
+    else        snprintf(g_kind + n, sizeof g_kind - n, ".  %u x %u, %s", (unsigned)g_info.width, (unsigned)g_info.height, kind);
     say(GOOD, g_kind);
     state(ON);
     atomic_store(&g_ready, 1);
@@ -673,13 +716,15 @@ static void usage(void) {
           "  --size=WxH     another screen than the board's own; black and white, or\n"
           "  --color        in colour, or\n"
           "  --grey=BITS    in shades of grey, 1 to 8 bits of them\n"
+          "  --lcd=CxR      a character LCD of C columns and R rows, such as 16x2, with 8\n"
+          "                 characters that programs can draw; --lcd=CxR,N for N of them\n"
           "  --no-dots      no gap between the dots\n"
           "  --uk           a UK keyboard; otherwise US\n"
           "  --type=TEXT    types this on the board; \\n is Enter, \\t Tab, \\e Escape,\n"
           "                 \\b Backspace, \\u \\d \\l \\r the arrows\n"
           "  --seconds=N    stops after this long, --shot=FILE with a picture (PPM)\n"
           "  --replay=FILE  hxui's replay script, for the tests\n"
-          "  program: what to run: menu, panel, demo, keys, shell, snake, or any in /host\n"
+          "  program: what to run: menu, panel, demo, keys, lcd, shell, snake, or any in /host\n"
           "  In the window: F11 outlines what changes, F12 unplugs the keyboard.\n"
           "  mgport lists the ports, and says whether one is fast.\n", stderr);
 }
@@ -692,30 +737,32 @@ static int add_program(const char *name) {
     return c->count++;
 }
 
-static int add_screen(unsigned w, unsigned h, bool color, unsigned grey) {
+static int add_screen(unsigned w, unsigned h, uint8_t format, unsigned grey) {
     static char name[60];
     Combo *c = &g_combo[SCREEN];
-    Screen k = { name, (uint16_t)w, (uint16_t)h, color || grey ? GFX_8BIT : GFX_1BIT, (uint8_t)grey };
+    Screen k = { name, (uint16_t)w, (uint16_t)h, format, (uint8_t)grey };
     for (int i = 0; i < c->count; i++)
         if (g_screens[i].width == k.width && g_screens[i].height == k.height && g_screens[i].format == k.format &&
             g_screens[i].grey == k.grey) return i;
-    if (grey) snprintf(name, sizeof name, "%u x %u, %u greys", w, h, 1u << grey);
-    else      snprintf(name, sizeof name, "%u x %u, %s", w, h, color ? "colour" : "black and white");
+    if (format == LINK_TEXT) snprintf(name, sizeof name, "%u x %u characters, %u to draw", w, h, grey);
+    else if (grey)           snprintf(name, sizeof name, "%u x %u, %u greys", w, h, 1u << grey);
+    else                     snprintf(name, sizeof name, "%u x %u, %s", w, h, format == GFX_8BIT ? "colour" : "black and white");
     g_screens[c->count] = k;
     return c->count++;
 }
 
 int main(int argc, char **argv) {
     const char *port = NULL, *picture = NULL, *script = NULL, *program = NULL;
-    unsigned    width = 0, height = 0, grey = 0, seconds = 0;
-    bool        color = false, at_once = false, dots = true;
+    unsigned    width = 0, height = 0, grey = 0, seconds = 0, cols = 0, rows = 0, glyphs = 8;
+    bool        color = false, at_once = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (sscanf(a, "--size=%ux%u", &width, &height) == 2) continue;
+        if (sscanf(a, "--lcd=%ux%u,%u", &cols, &rows, &glyphs) >= 2) continue;
         if (sscanf(a, "--seconds=%u", &seconds) == 1) continue;
         if (sscanf(a, "--grey=%u", &grey) == 1 && grey >= 1 && grey <= 8) continue;
         if (!strcmp(a, "--color"))       { color = true; continue; }
-        if (!strcmp(a, "--no-dots"))     { dots = false; continue; }
+        if (!strcmp(a, "--no-dots"))     { g_dots = false; continue; }
         if (!strcmp(a, "--connect"))     { at_once = true; continue; }
         if (!strcmp(a, "--uk"))          { g_layout = &input_layout_uk; continue; }
         if (!strncmp(a, "--port=", 7))   { port = a + 7; at_once = true; continue; }
@@ -726,13 +773,19 @@ int main(int argc, char **argv) {
         program = a;
     }
     if (program) g_combo[PROGRAM].picked = add_program(program);
-    if (width || color || grey) {
+    if (cols || rows) {
+        if (!cols || !rows || cols > TEXT_LCD_COLS || cols * rows > TEXT_LCD_CELLS || glyphs > TEXT_LCD_GLYPHS) {
+            fprintf(stderr, "mglcd: no character LCD of %ux%u: 1x1 to 80x4, with up to 16 characters to draw\n", cols, rows);
+            return 2;
+        }
+        g_combo[SCREEN].picked = add_screen(cols, rows, LINK_TEXT, glyphs);
+    } else if (width || color || grey) {
         if (!width) { width = 320; height = 240; }
         if (width < 16 || height < 16 || width > 2048 || height > 2048 || (width + 31) / 32 * 32 * height > MOST) {
             fprintf(stderr, "mglcd: no screen of %ux%u\n", width, height);
             return 2;
         }
-        g_combo[SCREEN].picked = add_screen(width, height, color, grey);
+        g_combo[SCREEN].picked = add_screen(width, height, color || grey ? GFX_8BIT : GFX_1BIT, grey);
     }
 
     /* 96 dpi: a unit is a pixel, so the dots come out even. */
@@ -763,7 +816,6 @@ int main(int argc, char **argv) {
     g_menu = hxu_surface_new(root, &(hxu_surface_desc){
         .name = "list", .anchor = HXU_PIN(0, 0), .flags = HXU_HIDDEN, .draw = draw_menu, .on = menu_events });
     if (!g_lcd || !g_card || !g_leave || !g_button || !g_status || !g_menu) { fputs("mglcd: no memory\n", stderr); return 1; }
-    lcd_dots(g_lcd, dots);
     say(PLAIN, "Pick a port and press Open.");
     state(OFF);
 
