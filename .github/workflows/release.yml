@@ -1,0 +1,65 @@
+# Builds the packages and publishes them, when a tag v* is pushed: a release
+# named after it.
+#
+# The tests (ci.yml) run first, and nothing is published unless they pass.
+# Packages, made on Linux by hxide dist (mglcd.hxproj's [package]s):
+#   mglcd-linux-x86_64.tar.gz     mglcd, mgport, the README
+#   mglcd-windows-x86_64.zip      mglcd.exe and mgport.exe, built by MinGW-w64
+#   mglcd-sha256.txt              both packages' SHA-256
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mglcd
+      - name: Get hxide (its release, with its toolchain), hxui and Microgarbage OS
+        run: |
+          mglcd/ci/get-hxide.sh hxide
+          echo "$PWD/hxide" >> "$GITHUB_PATH"
+          cd mglcd && ci/get-hxci.sh && ci/get-hxui.sh && ci/get-microgarbage.sh
+      - name: Install zip (hxide dist zips the Windows package with it)
+        run: command -v zip || { sudo apt-get update -qq && sudo apt-get install -y -qq zip; }
+      - name: Build the packages
+        working-directory: mglcd
+        run: |
+          hxide dist
+          cd dist/packages
+          sha256sum mglcd-linux-x86_64.tar.gz mglcd-windows-x86_64.zip > mglcd-sha256.txt
+          cat mglcd-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            mglcd/dist/packages/mglcd-linux-x86_64.tar.gz
+            mglcd/dist/packages/mglcd-windows-x86_64.zip
+            mglcd/dist/packages/mglcd-sha256.txt
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Publish the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "mgLCD $GITHUB_REF_NAME" --generate-notes \
+            dist/mglcd-linux-x86_64.tar.gz dist/mglcd-windows-x86_64.zip dist/mglcd-sha256.txt

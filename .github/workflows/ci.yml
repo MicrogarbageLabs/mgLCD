@@ -30,3 +30,34 @@ jobs:
         run: dist/mglcd-headless/release/mglcd-headless --seconds=2 --shot=window.ppm && test -s window.ppm
       - name: List the ports
         run: dist/mgport/release/mgport
+      - name: The tests as a Windows program, for the job below
+        run: hxide test -t lib-win || test -f build/lib-win/debug/run_tests_mglcd.exe   # no wine here to run them with
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/mgport-win/release/mgport.exe
+            dist/mglcd-win/release/mglcd.exe
+            build/lib-win/debug/run_tests_mglcd.exe
+
+  # What was built above, on Windows itself. It has no board, and may have no
+  # ports: this is that the list and the errors work.
+  windows:
+    name: Windows
+    needs: linux
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Test
+        run: build/lib-win/debug/run_tests_mglcd.exe
+      - name: List the ports
+        run: dist/mgport-win/release/mgport.exe
+      - name: A port that isn't there
+        run: |
+          code=0; dist/mgport-win/release/mgport.exe COM77 || code=$?
+          test $code = 3

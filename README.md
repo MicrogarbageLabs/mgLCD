@@ -6,6 +6,16 @@ for a board that has neither. Linux and Windows.
 The board runs [Microgarbage OS](https://github.com/MicrogarbageLabs/MicrogarbageOS).
 Today that's the Nucleo-H745ZI-Q (`boards/nucleo-h745`).
 
+## Getting it
+
+[The latest release](https://github.com/MicrogarbageLabs/mgLCD/releases/latest)
+has a folder for each system, with nothing to install:
+
+- **Linux** (x86-64, X11): a distribution from 2024 or later, such as Ubuntu 24.04.
+- **Windows** (x86-64): 10 or later. Not tried with a board yet.
+
+The board needs Microgarbage OS v0.7.0 or later.
+
 ## Using it
 
 ```sh
@@ -70,7 +80,7 @@ hxide build release -t mgport       # mgport-win
 hxide test san -t lib
 ```
 
-`ci/get-microgarbage.sh` needs a Microgarbage OS with the question in it. Until
-a release has it, set `MICROGARBAGE_DIR` to a checkout (the script says how).
+The link's protocol comes from Microgarbage OS's release. To try a change to it
+that isn't in one yet, set `MICROGARBAGE_DIR` to a checkout (the script says how).
 
 Public domain (CC0). No warranty.

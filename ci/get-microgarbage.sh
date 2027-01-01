@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # ci/get-microgarbage.sh [DIR] -- Microgarbage OS's pinned release packages,
 # for Linux and Windows, into DIR (default: deps): DIR/microgarbage-linux-x86_64/
-# and DIR/microgarbage-windows-x86_64/. mgLCD takes the link's protocol from
+# and DIR/microgarbage-windows-x86_64/, checked against the SHA-256s below. mgLCD takes the link's protocol from
 # them, gfx/display_link.h, and the display it draws on: the same code that
 # the board runs.
 #
-# MICROGARBAGE_VERSION picks the release (default below).
+# MICROGARBAGE_VERSION picks another release, whose checksums aren't known here.
 # MICROGARBAGE_DIR takes it from a checkout instead, built first with
 #   hxide build release -t linux && hxide build release -t windows
 # for a change to the protocol that no release has yet.
 set -euo pipefail
 
-ver=${MICROGARBAGE_VERSION:-nightly}       # the first release with LINK_QUERY in it, once there is one
+pinned=v0.7.0
+sums='012daa9f31952dac31f47e9cb0180c61ba4febaa3d9e1f935d85de5d511aa229  microgarbage-linux-x86_64.tar.gz
+d0a446066663903af75afec902ef75411b34edc44fc28d669c0c41640bc12d77  microgarbage-windows-x86_64.zip'
+
+ver=${MICROGARBAGE_VERSION:-$pinned}
 dir=${1:-deps}
 
 if [ -n "${MICROGARBAGE_DIR:-}" ]; then
@@ -29,6 +33,7 @@ else
     for name in microgarbage-linux-x86_64.tar.gz microgarbage-windows-x86_64.zip; do
         curl -sSfL --retry 3 -o "$tmp/$name" "$url/$name"
     done
+    if [ "$ver" = "$pinned" ]; then (cd "$tmp" && echo "$sums" | sha256sum -c --quiet -); fi
     mkdir -p "$dir"
     tar xzf "$tmp/microgarbage-linux-x86_64.tar.gz" -C "$dir" --overwrite
     unzip -qo "$tmp/microgarbage-windows-x86_64.zip" -d "$dir"
