@@ -14,7 +14,7 @@ has a folder for each system, with nothing to install:
 - **Linux** (x86-64, X11): a distribution from 2024 or later, such as Ubuntu 24.04.
 - **Windows** (x86-64): 10 or later. Not tried with a board yet.
 
-The board needs Microgarbage OS v0.7.0 or later.
+The board needs Microgarbage OS v0.7.0 or later, and v0.8.0 for character LCDs.
 
 ## Using it
 
@@ -35,8 +35,8 @@ you press Open.
 
 **Character LCDs** are in the same list: 16x2, 20x4 and others, drawn as they
 look. Some programs need pixels and end at once on one; `lcd` is made for them,
-and from `shell` anything that prints will do. They need firmware newer than
-v0.7.0.
+and from `shell` anything that prints will do. They need Microgarbage OS
+v0.8.0 on the board.
 
 F11 outlines what each frame changed. F12 unplugs the keyboard.
 

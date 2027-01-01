@@ -11,9 +11,9 @@
 # for a change to the protocol that no release has yet.
 set -euo pipefail
 
-pinned=v0.7.0
-sums='012daa9f31952dac31f47e9cb0180c61ba4febaa3d9e1f935d85de5d511aa229  microgarbage-linux-x86_64.tar.gz
-d0a446066663903af75afec902ef75411b34edc44fc28d669c0c41640bc12d77  microgarbage-windows-x86_64.zip'
+pinned=v0.8.0
+sums='0e2e826a99f608e6defe97e7e52db768239a6afe9a8180b4c4229392cb40e045  microgarbage-linux-x86_64.tar.gz
+3526f2f4109817064491c79af952bd471fdebed062ff06dc2cdb55de0989319b  microgarbage-windows-x86_64.zip'
 
 ver=${MICROGARBAGE_VERSION:-$pinned}
 dir=${1:-deps}
@@ -38,6 +38,6 @@ else
     tar xzf "$tmp/microgarbage-linux-x86_64.tar.gz" -C "$dir" --overwrite
     unzip -qo "$tmp/microgarbage-windows-x86_64.zip" -d "$dir"
 fi
-grep -q LINK_QUERY "$dir/microgarbage-linux-x86_64/include/gfx/display_link.h" 2>/dev/null ||
-    { echo "Microgarbage OS $ver is too old for mgLCD: its ports can't be asked what they are" >&2; exit 1; }
+grep -q LINK_TEXT_WELCOME "$dir/microgarbage-linux-x86_64/include/gfx/display_link.h" 2>/dev/null ||
+    { echo "Microgarbage OS $ver is too old for mgLCD: it has no character LCDs" >&2; exit 1; }
 echo "Microgarbage OS $ver in $dir"
