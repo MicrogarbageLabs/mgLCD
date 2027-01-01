@@ -1,0 +1,93 @@
+# mgLCD -- a board's LCD in a window on the PC, over its USB serial port.
+# Built with hxide (github.com/MicrogarbageLabs/hxide), for Linux and Windows.
+#
+#   ci/get-hxci.sh, ci/get-hxui.sh, ci/get-microgarbage.sh
+#                                       deps/: the tests' header, the window, and the link's protocol (releases)
+#   hxide test san -t lib               the tests
+#   hxide build release -t mglcd        dist/mglcd/release/mglcd: the window (X11)
+#   hxide build release -t mgport       dist/mgport/release/mgport: which ports there are, and is one fast
+#   hxide build release -t mglcd-win    mglcd.exe, and mgport-win
+#   hxide build release -t mglcd-headless   the window drawn off screen, for --shot and --replay
+#   hxide dist                          dist/packages/: what a release has
+
+name    = mglcd
+kind    = lib
+std.c   = c11
+cflags  = -Wall -Wextra -Wshadow
+incdir  = src deps/hxci/include deps/microgarbage-linux-x86_64/include
+exclude = tools/ deps/ docs/
+
+[release]
+cflags  = -O2
+
+[config san]
+cflags  = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
+ldflags = -fsanitize=address,undefined
+
+[target lib]                         # src/ and every test suite
+ldflags = deps/microgarbage-linux-x86_64/libmicrogarbage.a
+libs    = pthread m
+
+[target lib-win]                     # the same tests for Windows (wine)
+name    = mglcd
+cc      = x86_64-w64-mingw32-gcc
+defines = __USE_MINGW_ANSI_STDIO=1
+ldflags = -static deps/microgarbage-windows-x86_64/libmicrogarbage.a
+libs    = setupapi pthread winmm ws2_32 m
+
+[target mglcd]
+kind    = exe
+main    = tools/mglcd.c
+exclude = !tools/mglcd.c !tools/lcd.c tests/
+incdir  = tools deps/hxui-linux-x86_64/include
+ldflags = deps/hxui-linux-x86_64/libhxui-x11.a deps/microgarbage-linux-x86_64/libmicrogarbage.a
+libs    = dl pthread m
+
+[target mglcd-headless]
+name    = mglcd-headless
+kind    = exe
+main    = tools/mglcd.c
+exclude = !tools/mglcd.c !tools/lcd.c tests/
+incdir  = tools deps/hxui-linux-x86_64/include
+ldflags = deps/hxui-linux-x86_64/libhxui-headless.a deps/microgarbage-linux-x86_64/libmicrogarbage.a
+libs    = dl pthread m
+
+[target mgport]
+name    = mgport
+kind    = exe
+main    = tools/mgport.c
+exclude = !tools/mgport.c tests/
+ldflags = deps/microgarbage-linux-x86_64/libmicrogarbage.a
+libs    = pthread m
+
+[target mglcd-win]
+kind    = exe
+main    = tools/mglcd.c
+cc      = x86_64-w64-mingw32-gcc
+defines = __USE_MINGW_ANSI_STDIO=1
+exclude = !tools/mglcd.c !tools/lcd.c tests/
+incdir  = tools deps/hxui-windows-x86_64/include
+ldflags = -static -mwindows deps/hxui-windows-x86_64/libhxui-win32.a deps/microgarbage-windows-x86_64/libmicrogarbage.a
+libs    = setupapi gdi32 user32 m pthread winmm ws2_32 ole32
+
+[target mgport-win]
+name    = mgport
+kind    = exe
+main    = tools/mgport.c
+cc      = x86_64-w64-mingw32-gcc
+defines = __USE_MINGW_ANSI_STDIO=1
+exclude = !tools/mgport.c tests/
+ldflags = -static deps/microgarbage-windows-x86_64/libmicrogarbage.a
+libs    = setupapi pthread winmm ws2_32 m
+
+[package linux]
+targets = mglcd mgport
+files   = README.md LICENSE
+folder  = mglcd-linux-x86_64
+
+[package windows]
+targets = mglcd-win mgport-win
+files   = README.md LICENSE
+crlf    = *.md
+archive = zip
+folder  = mglcd-windows-x86_64
