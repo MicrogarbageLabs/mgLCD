@@ -8,8 +8,8 @@
  *  something that isn't a Microgarbage board would take them for its own.
  *  Public domain (CC0). No warranty.
  * ============================================================ */
-#ifndef MGLCD_ASK_H
-#define MGLCD_ASK_H
+#ifndef MGCONSOLE_ASK_H
+#define MGCONSOLE_ASK_H
 
 #include "serial.h"
 #include "gfx/display_link.h"
@@ -20,12 +20,16 @@ typedef enum {
     ASK_GONE                       /* the port closed, or *stop */
 } AskResult;
 
-/* Asks up to three times, for a second and a half. What else comes meanwhile
- * (a shell's greeting) is lost. stop: gives up once true; NULL if not wanted. */
-AskResult port_ask(Serial *s, LinkPort *out, bool (*stop)(void));
+/* What else came meanwhile: a shell's greeting, for a terminal to show. What
+ * doesn't fit is lost. */
+typedef struct { uint8_t bytes[4096]; size_t count; } Early;
+
+/* Asks up to three times, for a second and a half. stop: gives up once
+ * true. It and early: NULL if not wanted. */
+AskResult port_ask(Serial *s, LinkPort *out, bool (*stop)(void), Early *early);
 
 /* The answer in words, for a person: "usb2 on the Nucleo-H745ZI-Q: fast (USB),
  * 12 Mbit/s". */
 void port_describe(const LinkPort *port, char *out, size_t size);
 
-#endif /* MGLCD_ASK_H */
+#endif /* MGCONSOLE_ASK_H */

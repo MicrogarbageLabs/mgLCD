@@ -1,4 +1,4 @@
-# Builds mgLCD and runs its tests with hxide on every push and pull request,
+# Builds mgConsole and runs its tests with hxide on every push and pull request,
 # from pinned releases (ci/get-*.sh). The screen itself needs a board.
 name: ci
 
@@ -25,20 +25,20 @@ jobs:
       - name: Test (ASan, UBSan)
         run: hxide test san -t lib
       - name: Build
-        run: for t in mglcd mglcd-headless mgport mglcd-win mgport-win; do hxide build release -t $t; done
+        run: for t in mgconsole mgconsole-headless mgport mgconsole-win mgport-win; do hxide build release -t $t; done
       - name: Start the window, off screen
-        run: dist/mglcd-headless/release/mglcd-headless --seconds=2 --shot=window.ppm && test -s window.ppm
+        run: dist/mgconsole-headless/release/mgconsole-headless --seconds=2 --shot=window.ppm && test -s window.ppm
       - name: List the ports
         run: dist/mgport/release/mgport
       - name: The tests as a Windows program, for the job below
-        run: hxide test -t lib-win || test -f build/lib-win/debug/run_tests_mglcd.exe   # no wine here to run them with
+        run: hxide test -t lib-win || test -f build/lib-win/debug/run_tests_mgconsole.exe   # no wine here to run them with
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/mgport-win/release/mgport.exe
-            dist/mglcd-win/release/mglcd.exe
-            build/lib-win/debug/run_tests_mglcd.exe
+            dist/mgconsole-win/release/mgconsole.exe
+            build/lib-win/debug/run_tests_mgconsole.exe
 
   # What was built above, on Windows itself. It has no board, and may have no
   # ports: this is that the list and the errors work.
@@ -54,7 +54,7 @@ jobs:
         with:
           name: windows
       - name: Test
-        run: build/lib-win/debug/run_tests_mglcd.exe
+        run: build/lib-win/debug/run_tests_mgconsole.exe
       - name: List the ports
         run: dist/mgport-win/release/mgport.exe
       - name: A port that isn't there

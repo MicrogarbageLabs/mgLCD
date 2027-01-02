@@ -1,10 +1,11 @@
-/* mgLCD — a board's LCD and keyboard, in a window on the PC.
+/* mgConsole — a board's LCD and keyboard, in a window on the PC.
  *
  * It starts with what to connect to, as PuTTY does: pick a serial port and
- * press Open. The board on it is asked what the port is (ask.h); if it's a
- * fast one that can be a screen, a hello makes it one (gfx/display_link.h).
+ * press Open. The board on it is asked what the port is (ask.h); if it
+ * can be a screen, a hello makes it one (gfx/display_link.h).
  * The board says what LCD it has, and the window is that. Its keys go back.
- * Disconnecting gives the port back to a terminal.
+ * Disconnecting gives the port back to a terminal. All of it goes through the
+ * secure channel if the board wants that (channel.h).
  *
  * That may be a character LCD (gfx/text_lcd.h): lines of text, which are drawn
  * here as such a display looks, a few pixels to each of its dots.
@@ -16,6 +17,9 @@
  * Public domain (CC0). No warranty. */
 
 #include "ask.h"
+#include "channel.h"
+#include "console.h"
+#include "keymap.h"
 #include "lcd.h"
 
 #include "hxui.h"
@@ -30,7 +34,7 @@
 #include <string.h>
 
 enum { LCD_DOT = 4 };                  /* pixels to a character LCD's dot, if they fit */
-enum { MOST = 640 * 480, CARD_W = 560, CARD_H = 292, FIELD = 120, STATUS = 34, ROW = 30, ITEMS = 24 };
+enum { MOST = 640 * 480, CARD_W = 560, CARD_H = 380, FIELD = 120, STATUS = 34, ROW = 30, ITEMS = 24, MODE_Y = 98 };
 
 /* ---- what can be picked ---- */
 
@@ -64,16 +68,24 @@ typedef struct {
 } Combo;
 static Combo g_combo[COMBOS] = {
     { "port",    "Serial port",  58, 0, -1, NULL },
-    { "screen",  "Screen",       98, 13,  0, NULL },
-    { "program", "Program",     138, 8,  0, NULL },
+    { "screen",  "Screen",      138, 13,  0, NULL },
+    { "program", "Program",     178, 8,  0, NULL },
 };
 
 /* ---- the window ---- */
 
 static hxu         *g_ui;
-static hxu_font    *g_font;
+static hxu_font    *g_font, *g_mono;
 static hxu_surface *g_card, *g_button, *g_status, *g_leave, *g_menu;
 static Lcd         *g_lcd;
+static Console     *g_console;
+static atomic_bool  g_terminal;        /* this connection is one: g_console, and not g_lcd */
+static hxu_surface *g_mode;            /* Display or Terminal: */
+static bool         g_want_terminal;   /* as picked, for a fast port */
+static bool         g_slow_display;    /* and for a slow one: a character LCD, and not a terminal */
+static bool         g_known_slow;      /* this connection's port, before it was asked */
+static bool         g_by_switch;       /* a screen was asked for on the command line: then it's tried anyway */
+static char         g_slow[sizeof g_ports[0].path];        /* a port that said it's slow, when it was asked */
 static int          g_open = -1;       /* the combo whose menu is open */
 static int          g_hot = -1;        /* the item the pointer or the arrows are on */
 static char         g_says[400];
@@ -99,7 +111,8 @@ static bool         g_dots = true;
 static Display      g_display;
 static uint8_t      g_buffer[2][GFX_BYTES(MOST, 1, 8)];
 static atomic_uint  g_frames, g_bytes; /* since it connected */
-static char         g_kind[160];       /* the port, in words: written before `connected` is posted */
+static char         g_kind[220];       /* the port, in words: written before `connected` is posted */
+static bool         g_was_slow;        /* the port said so; before `ended` is */
 static char         g_why[400];        /* why it ended, "" if asked to; before `ended` is */
 static int          g_result;
 
@@ -107,6 +120,7 @@ static int          g_result;
  * takes them out. Usage 0 is the keyboard itself, in or out. */
 static struct { uint8_t usage, down; } g_keys[256];
 static atomic_uint  g_keys_in, g_keys_out;
+static bool         g_secure_only;     /* --secure */
 static const char  *g_type;            /* --type's text, still to go */
 static const InputLayout *g_layout = &input_layout_us;
 
@@ -115,20 +129,20 @@ static void ended(hxu *ui, void *arg);
 
 static bool stopping(void) { return atomic_load(&g_stop); }
 
-static bool send_keys(Serial *s) {
+static bool send_keys(Channel *s) {
     uint8_t packet[LINK_HEADER + 2];
     while (atomic_load(&g_keys_out) != atomic_load(&g_keys_in)) {
         unsigned at = atomic_load(&g_keys_out) % 256u;
         uint8_t  data[2] = { g_keys[at].usage, g_keys[at].down };
         unsigned n = data[0] ? link_packet(packet, LINK_KEY, data, 2) : link_packet(packet, LINK_PLUG, data + 1, 1);
         atomic_fetch_add(&g_keys_out, 1);
-        if (!serial_write(s, packet, n)) return false;
+        if (!channel_write(s, packet, n)) return false;
     }
     return true;
 }
 
 /* The next of --type's keys, one every 50 ms, each down and up. */
-static void type_next(Serial *s, uint32_t now) {
+static void type_next(Channel *s, uint32_t now) {
     static const char    k_names[] = "ntebudlr";
     static const uint8_t k_usages[] = { INPUT_KEY_ENTER, INPUT_KEY_TAB, INPUT_KEY_ESCAPE, INPUT_KEY_BACKSPACE,
                                         INPUT_KEY_UP, INPUT_KEY_DOWN, INPUT_KEY_LEFT, INPUT_KEY_RIGHT };
@@ -150,7 +164,7 @@ static void type_next(Serial *s, uint32_t now) {
     }
     if (!usage) return;
     const uint8_t keys[4][2] = { { INPUT_KEY_LEFT_SHIFT, 1 }, { usage, 1 }, { usage, 0 }, { INPUT_KEY_LEFT_SHIFT, 0 } };
-    for (int i = shift ? 0 : 1; i < (shift ? 4 : 3); i++) serial_write(s, packet, link_packet(packet, LINK_KEY, keys[i], 2));
+    for (int i = shift ? 0 : 1; i < (shift ? 4 : 3); i++) (void)channel_write(s, packet, link_packet(packet, LINK_KEY, keys[i], 2));
 }
 
 /* What the board's screen is, from its welcome. False: it can't be shown. */
@@ -176,7 +190,40 @@ static bool read_welcome(const LinkReader *r) {
 }
 
 /* Until it's stopped: NULL, or why it couldn't go on. */
-static const char *talk(Serial *s) {
+static const char *talk_terminal(Channel *s, const LinkPort *port, const Early *early) {
+    static uint8_t in[16384];
+    static char    typed[256];
+    size_t         typing = 0;
+    for (const char *p = g_type ? g_type : ""; *p && typing < sizeof typed; p++) {
+        static const char k_names[] = "nteb", k_bytes[] = "\r\t\x1b\x7f";
+        const char *at = *p == '\\' && p[1] ? strchr(k_names, p[1]) : NULL;
+        typed[typing++] = at ? k_bytes[at - k_names] : *p;
+        if (at) p++;
+    }
+    while (hxu_post(g_ui, connected, NULL) != 0) host_platform_sleep_ms(1);
+    while (!atomic_load(&g_ready)) {
+        if (stopping()) return NULL;
+        host_platform_sleep_ms(1);
+    }
+    if (!s->secure) console_write(g_console, early->bytes, early->count);
+    uint32_t start = host_platform_monotonic_ms(NULL);
+    while (!stopping()) {
+        uint8_t  out[32], packet[LINK_SIZE_BYTES];   /* a little: the board reads a UART by hand */
+        unsigned cols, rows;
+        int      n = channel_read(s, in, sizeof in);
+        if (n < 0) return channel_why(s);
+        if (n) console_write(g_console, in, (size_t)n);
+        atomic_fetch_add(&g_bytes, (unsigned)n);
+        if (console_resized(g_console, &cols, &rows) && port->sizes &&
+            !channel_write(s, packet, link_size(packet, cols, rows))) return channel_why(s);
+        if (typing && host_platform_monotonic_ms(NULL) - start > 500) { console_type(g_console, typed, typing); typing = 0; }
+        size_t k = console_read(g_console, out, sizeof out);
+        if (k && !channel_write(s, out, k)) return channel_why(s);
+    }
+    return NULL;
+}
+
+static const char *talk(Channel *s) {
     static uint8_t    in[16384];
     static LinkReader reader;
     static LinkView   view;
@@ -187,10 +234,10 @@ static const char *talk(Serial *s) {
     uint32_t    asked = host_platform_monotonic_ms(NULL);
     memset(&reader, 0, sizeof reader);
     link_hello(hello, &g_hello);
-    if (!serial_write(s, hello, sizeof hello)) return "The port has gone.";
+    if (!channel_write(s, hello, sizeof hello)) return channel_why(s);
     while (!stopping()) {
-        int n = serial_read(s, in, sizeof in);
-        if (n < 0) return "The port has gone: was the board unplugged, or reset?";
+        int n = channel_read(s, in, sizeof in);
+        if (n < 0) return channel_why(s);
         for (int i = 0; i < n && !stopping(); i++) {
             LinkViewResult r;
             if (!link_read(&reader, in[i])) continue;
@@ -203,7 +250,7 @@ static const char *talk(Serial *s) {
                 return why;
             }
             if ((reader.type == LINK_WELCOME || reader.type == LINK_TEXT_WELCOME) && !welcome) {
-                if (!read_welcome(&reader)) return "The board's screen is one that mgLCD can't show.";
+                if (!read_welcome(&reader)) return "The board's screen is one that mgConsole can't show.";
                 while (hxu_post(g_ui, connected, NULL) != 0) host_platform_sleep_ms(1);
                 while (!atomic_load(&g_ready)) {
                     if (stopping()) return NULL;
@@ -226,11 +273,11 @@ static const char *talk(Serial *s) {
         uint32_t now = host_platform_monotonic_ms(NULL);
         if (welcome) {
             atomic_fetch_add(&g_bytes, (unsigned)n);
-            if (!send_keys(s)) return "The port has gone.";
+            if (!send_keys(s)) return channel_why(s);
             type_next(s, now);
         } else if (now - asked > 1500) {
             if (++hellos > 3) return "The board didn't answer the request for a screen.";
-            if (!serial_write(s, hello, sizeof hello)) return "The port has gone.";
+            if (!channel_write(s, hello, sizeof hello)) return channel_why(s);
             asked = now;
         }
     }
@@ -245,19 +292,33 @@ static void *run(void *arg) {
         snprintf(g_why, sizeof g_why, "%s can't be used: %s.", g_path, serial_error());
     } else {
         LinkPort  port;
-        AskResult r = port_ask(s, &port, stopping);
+        static Early early;
+        AskResult r = port_ask(s, &port, stopping, &early);
         if (r == ASK_OK) snprintf(g_kind, sizeof g_kind, "%s, %s", port.board, port.name);
+        /* It turns out to be slow, and nobody picked an LCD that would do there. */
+        if (r == ASK_OK && !port.fast && !g_known_slow && !g_by_switch && g_hello.format != LINK_TEXT) g_terminal = true;
         if (r == ASK_GONE && !stopping()) {
             snprintf(g_why, sizeof g_why, "The port has gone.");
         } else if (r == ASK_SILENT) {
             snprintf(g_why, sizeof g_why, "No answer: it isn't a Microgarbage board, or its firmware is too old to say what the port is.");
-        } else if (r == ASK_OK && !port.fast) {
-            snprintf(g_why, sizeof g_why, "That's a slow serial port (%s, %u bits/s). Pick one of the board's own USB ports.",
+        } else if (r == ASK_OK && !g_terminal && !port.fast && !port.screen) {
+            snprintf(g_why, sizeof g_why, "That's a slow serial port (%s, %u bits/s). Pick one of the board's own USB ports, or give the board newer firmware.",
                      port.name, (unsigned)port.bits_per_second);
-        } else if (r == ASK_OK && !port.screen) {
+        } else if (r == ASK_OK && !g_terminal && port.fast && !port.screen) {
             snprintf(g_why, sizeof g_why, "That port is fast, but the board's screen is on another one: this is %s.", port.name);
         } else if (r == ASK_OK) {
-            const char *why = talk(s);
+            static Channel c;
+            if (!port.fast) snprintf(g_kind, sizeof g_kind, "%s, %s, slow", port.board, port.name);
+            g_was_slow = !port.fast;
+            const char *why = !port.secure && g_secure_only ? "That port isn't encrypted, and --secure was asked for."
+                                                            : channel_open(&c, s, &port, false, stopping);
+            if (!why) {
+                size_t n = strlen(g_kind);
+                snprintf(g_kind + n, sizeof g_kind - n, c.paired ? ", now paired, encrypted" : c.secure ? ", encrypted" : ", NOT encrypted");
+                why = g_terminal ? talk_terminal(&c, &port, &early) : talk(&c);
+                if (!g_terminal && atomic_load(&g_ready)) channel_goodbye(&c);     /* it was a screen */
+                channel_close(&c);
+            }
             if (why && !stopping()) snprintf(g_why, sizeof g_why, "%s", why);
         }
         serial_close(s);
@@ -275,14 +336,17 @@ static void say(int tone, const char *text) {
     hxu_invalidate(g_card);
 }
 
+static hxu_surface *shown_surface(void) { return g_terminal ? console_surface(g_console) : lcd_surface(g_lcd); }
+
 /* The card, or the screen: whichever it is has the keys. */
 static void state(int s) {
     g_state = s;
-    bool screen = s == ON || (s == ENDING && !(hxu_flags(lcd_surface(g_lcd)) & HXU_HIDDEN));
-    hxu_set_flags(lcd_surface(g_lcd), screen ? 0 : HXU_HIDDEN, screen ? HXU_HIDDEN : 0);
+    bool screen = s == ON || (s == ENDING && !(hxu_flags(shown_surface()) & HXU_HIDDEN));
+    hxu_set_flags(lcd_surface(g_lcd), screen && !g_terminal ? 0 : HXU_HIDDEN, screen && !g_terminal ? HXU_HIDDEN : 0);
+    hxu_set_flags(console_surface(g_console), screen && g_terminal ? 0 : HXU_HIDDEN, screen && g_terminal ? HXU_HIDDEN : 0);
     hxu_set_flags(g_leave, screen ? 0 : HXU_HIDDEN, screen ? HXU_HIDDEN : 0);
     hxu_set_flags(g_card, screen ? HXU_HIDDEN : 0, screen ? 0 : HXU_HIDDEN);
-    hxu_focus(screen ? lcd_surface(g_lcd) : g_card);
+    hxu_focus(screen ? shown_surface() : g_card);
     hxu_invalidate(g_card);
     hxu_invalidate(g_button);
     hxu_invalidate(g_leave);
@@ -300,10 +364,42 @@ static void key_to_board(uint8_t usage, bool down) {
 static uint8_t g_held[256 / 8];        /* what the board was told is down */
 static bool    g_caps, g_unplugged;
 
+/* A UART behind an adapter is known by the adapter's maker; any other by asking,
+ * which waits for Open, as opening a port isn't harmless (serial.h). */
+static bool is_slow(void) {
+    int i = g_combo[PORT].picked;
+    return !g_by_switch && i >= 0 && !g_ports[i].board && (g_ports[i].adapter || !strcmp(g_ports[i].path, g_slow));
+}
+static bool is_terminal(void) { return is_slow() ? !g_slow_display : g_want_terminal; }
+
+/* What a list has now: a slow port's screens are the character LCDs, and the
+ * board's own, which is one there. Which of them each row is, and how many. */
+static int rows_of(int k, int which[ITEMS]) {
+    int n = 0;
+    for (int i = 0; i < g_combo[k].count; i++)
+        if (k != SCREEN || !i || g_screens[i].format == LINK_TEXT || !is_slow()) which[n++] = i;
+    return n;
+}
+static int picked_in(int k) {
+    int i = g_combo[k].picked;
+    return k == SCREEN && i > 0 && g_screens[i].format != LINK_TEXT && is_slow() ? 0 : i;
+}
+
+/* A terminal has no screen to pick, and its program is the shell. */
+static void mode_changed(void) {
+    bool t = is_terminal();
+    for (int k = SCREEN; k <= PROGRAM; k++) hxu_set_flags(g_combo[k].surface, t ? HXU_HIDDEN : 0, t ? 0 : HXU_HIDDEN);
+    hxu_invalidate(g_mode);
+    hxu_invalidate(g_card);
+}
+
 static void connect_now(void) {
-    const Screen *k = &g_screens[g_combo[SCREEN].picked];
+    const Screen *k = &g_screens[picked_in(SCREEN)];
     if (g_combo[PORT].picked < 0) { say(BAD, "Pick a serial port first."); return; }
     snprintf(g_path, sizeof g_path, "%s", g_ports[g_combo[PORT].picked].path);
+    g_was_slow = false;
+    g_terminal = is_terminal();
+    g_known_slow = is_slow();
     g_hello = (LinkHello){ k->width, k->height, k->format, k->grey, 0, g_layout == &input_layout_uk, "" };
     snprintf(g_hello.program, sizeof g_hello.program, "%s", g_programs[g_combo[PROGRAM].picked]);
     atomic_store(&g_stop, false);
@@ -327,6 +423,13 @@ static void disconnect(void) {
 static void connected(hxu *ui, void *arg) {
     (void)arg;
     if (g_state != CONNECTING) return;
+    if (g_terminal) {
+        state(ON);                         /* it has its size once it's shown */
+        console_start(g_console);
+        say(GOOD, g_kind);
+        atomic_store(&g_ready, 1);
+        return;
+    }
     lcd_dots(g_lcd, g_dots && !g_text);    /* a character LCD's are in the picture */
     if (!lcd_start(g_lcd, &g_info) || !display_init(&g_display, &g_info, &lcd_backend, g_lcd, g_buffer[0], g_buffer[1]) ||
         (g_text && !text_lcd_view_init(&g_text_view, &g_text_info, &g_display, g_dot))) {
@@ -351,8 +454,12 @@ static void ended(hxu *ui, void *arg) {
     (void)arg;
     pthread_join(g_thread, NULL);
     lcd_stop(g_lcd);
+    console_stop(g_console);
     bool asked = g_state == ENDING;
+    if (g_was_slow) snprintf(g_slow, sizeof g_slow, "%s", g_path);
+    g_by_switch = false;
     state(OFF);
+    mode_changed();
     g_next_look = hxu_time_us(ui);
     hxu_wake_at(ui, g_next_look);
     if (g_closing) { hxu_quit(ui, 0); return; }
@@ -378,6 +485,7 @@ static void look_for_ports(void) {
     /* None yet: a board's first port, where the screen is. Never one of some other thing. */
     if (c->picked < 0 && n && g_ports[0].board) c->picked = 0;
     if (g_hot >= c->count && g_open == PORT) g_hot = -1;
+    mode_changed();
     hxu_invalidate(c->surface);
     hxu_invalidate(g_menu);
 }
@@ -419,8 +527,8 @@ static void draw_combo(hxu_surface *s, hxu_canvas *c) {
     char     what[300], note[60];
     hxu_fill(c, b, HXU_DP(4), BOX);
     hxu_stroke(c, b, HXU_DP(4), HXU_DP(1), g_open == k ? ACCENT : EDGE);
-    if (g_combo[k].picked >= 0) {
-        item_text(k, g_combo[k].picked, what, sizeof what, note, sizeof note);
+    if (picked_in(k) >= 0) {
+        item_text(k, picked_in(k), what, sizeof what, note, sizeof note);
         hxu_unit w = *note ? hxu_text_measure(g_font, HXU_DP(14), note, -1).width + HXU_DP(10) : 0;
         text(c, HXU_DP(10), HXU_DP(20), b.w - HXU_DP(36) - w, what, TEXT);
         if (w) text(c, b.w - HXU_DP(26) - w + HXU_DP(5), HXU_DP(20), w, note, FAINT);
@@ -432,14 +540,30 @@ static void draw_combo(hxu_surface *s, hxu_canvas *c) {
     hxu_line(c, x, y + HXU_DP(2), x + HXU_DP(4), y - HXU_DP(2), HXU_DP(1.5), 1, FAINT);
 }
 
+static const char *const k_modes[] = { "Display", "Terminal" };
+
+static void draw_mode(hxu_surface *s, hxu_canvas *c) {
+    hxu_rect b = hxu_bounds(s);
+    hxu_unit half = b.w / 2;
+    bool     on = is_terminal();
+    hxu_fill(c, b, HXU_DP(4), BOX);
+    hxu_fill(c, (hxu_rect){ on ? half : 0, 0, half, b.h }, HXU_DP(4), ACCENT);
+    hxu_stroke(c, b, HXU_DP(4), HXU_DP(1), EDGE);
+    for (int i = 0; i < 2; i++) {
+        hxu_unit w = hxu_text_measure(g_font, HXU_DP(14), k_modes[i], -1).width;
+        text(c, half * i + (half - w) / 2, HXU_DP(20), half, k_modes[i], i == on ? TEXT : FAINT);
+    }
+}
+
 static void draw_menu(hxu_surface *s, hxu_canvas *c) {
     hxu_rect b = hxu_bounds(s);
     if (g_open < 0) return;
     hxu_fill(c, b, HXU_DP(4), BOX);
-    for (int i = 0; i < g_combo[g_open].count; i++) {
+    int which[ITEMS], n = rows_of(g_open, which);
+    for (int i = 0; i < n; i++) {
         char     what[300], note[60];
         hxu_rect r = { HXU_DP(2), HXU_DP(2 + i * ROW), b.w - HXU_DP(4), HXU_DP(ROW) };
-        item_text(g_open, i, what, sizeof what, note, sizeof note);
+        item_text(g_open, which[i], what, sizeof what, note, sizeof note);
         if (i == g_hot) hxu_fill(c, r, HXU_DP(3), ACCENT);
         hxu_unit w = *note ? hxu_text_measure(g_font, HXU_DP(14), note, -1).width + HXU_DP(10) : 0;
         text(c, HXU_DP(10), r.y + HXU_DP(20), b.w - HXU_DP(20) - w, what, TEXT);
@@ -470,16 +594,23 @@ static void draw_card(hxu_surface *s, hxu_canvas *c) {
     hxu_fill(c, b, HXU_DP(8), HXU_RGB(36, 38, 44));
     hxu_stroke(c, b, HXU_DP(8), HXU_DP(1), EDGE);
     text(c, HXU_DP(20), HXU_DP(34), wide, "Connect to a board", TEXT);
-    for (int i = 0; i < COMBOS; i++) text(c, HXU_DP(20), HXU_DP(g_combo[i].y + 20), HXU_DP(FIELD - 24), g_combo[i].label, FAINT);
-    int n = (int)strlen(g_says);
-    if (hxu_text_measure(g_font, HXU_DP(14), g_says, n).width > wide) {
+    bool t = is_terminal();
+    for (int i = 0; i < (t ? SCREEN : COMBOS); i++) text(c, HXU_DP(20), HXU_DP(g_combo[i].y + 20), HXU_DP(FIELD - 24), g_combo[i].label, FAINT);
+    text(c, HXU_DP(20), HXU_DP(MODE_Y + 20), HXU_DP(FIELD - 24), "Use it as", FAINT);
+    if (t) text(c, HXU_DP(FIELD), HXU_DP(158), b.w - HXU_DP(FIELD + 20),
+                "The board's shell, with the mouse.", FAINT);
+    /* By words, on as many lines as it takes; a key is one long word. */
+    const char *at = g_says;
+    for (int y = 284; *at && y < CARD_H; y += 20) {
         char line[sizeof g_says];
-        while (n > 0 && (g_says[n] != ' ' || hxu_text_measure(g_font, HXU_DP(14), g_says, n).width > wide)) n--;
-        snprintf(line, sizeof line, "%.*s", n, g_says);
-        text(c, HXU_DP(20), HXU_DP(248), wide, line, k_tones[g_tone]);
-        text(c, HXU_DP(20), HXU_DP(270), wide, g_says + n + (n > 0), k_tones[g_tone]);
-    } else {
-        text(c, HXU_DP(20), HXU_DP(248), wide, g_says, k_tones[g_tone]);
+        int  n = (int)strlen(at), all = n;
+        while (n > 1 && ((n < all && at[n] != ' ') || hxu_text_measure(g_font, HXU_DP(14), at, n).width > wide)) n--;
+        if (n == 1)
+            for (n = all; n > 1 && hxu_text_measure(g_font, HXU_DP(14), at, n).width > wide;) n--;
+        snprintf(line, sizeof line, "%.*s", n, at);
+        text(c, HXU_DP(20), HXU_DP(y), wide, line, k_tones[g_tone]);
+        at += n;
+        while (*at == ' ') at++;
     }
 }
 
@@ -495,13 +626,16 @@ static void close_menu(void) {
 static void open_menu(int k) {
     Combo *c = &g_combo[k];
     close_menu();
+    if (k != PORT && is_terminal()) return;
     if (k == PORT) look_for_ports();
-    if (!c->count) return;
+    int which[ITEMS], n = rows_of(k, which);
+    if (!n) return;
     g_open = k;
-    g_hot = c->picked;
+    g_hot = -1;
+    for (int i = 0; i < n; i++) if (which[i] == picked_in(k)) g_hot = i;
     hxu_rect card = hxu_layout_rect(g_card), at = hxu_layout_rect(c->surface);
     hxu_unit x = card.x + at.x, y = card.y + at.y + at.h + HXU_DP(3);
-    hxu_set_anchor(g_menu, HXU_PIN(0, 0), x, y, x + at.w, y + HXU_DP(4 + c->count * ROW));
+    hxu_set_anchor(g_menu, HXU_PIN(0, 0), x, y, x + at.w, y + HXU_DP(4 + n * ROW));
     hxu_set_flags(g_menu, 0, HXU_HIDDEN);
     hxu_raise(g_menu);
     hxu_invalidate(g_menu);
@@ -509,11 +643,13 @@ static void open_menu(int k) {
 }
 
 static void pick(int k, int i) {
+    int which[ITEMS], n = rows_of(k, which);
     close_menu();
-    if (i < 0 || i >= g_combo[k].count) return;
-    g_combo[k].picked = i;
+    if (i < 0 || i >= n) return;
+    g_combo[k].picked = which[i];
     hxu_invalidate(g_combo[k].surface);
     hxu_invalidate(g_button);
+    mode_changed();
 }
 
 static void press_button(void) {
@@ -528,6 +664,20 @@ static int combo_events(hxu_surface *s, hxu_event *e) {
     if (e->type != HXU_EV_POINTER_DOWN) return 0;
     if (g_state != OFF) return 1;
     if (g_open == k) close_menu(); else open_menu(k);
+    return 1;
+}
+
+static void pick_mode(bool terminal) {
+    if (g_state != OFF) return;
+    close_menu();
+    if (is_slow()) g_slow_display = !terminal;
+    else           g_want_terminal = terminal;
+    mode_changed();
+}
+
+static int mode_events(hxu_surface *s, hxu_event *e) {
+    if (e->type != HXU_EV_POINTER_DOWN) return 0;
+    pick_mode(((hxu_pointer *)e->data)->x >= hxu_bounds(s).w / 2);
     return 1;
 }
 
@@ -547,7 +697,8 @@ static int menu_events(hxu_surface *s, hxu_event *e) {
     (void)s;
     if (e->type != HXU_EV_POINTER_DOWN && e->type != HXU_EV_POINTER_MOVE) return 0;
     int i = (int)((HXU_TO_DP(((hxu_pointer *)e->data)->y) - 2) / ROW);
-    if (i < 0 || g_open < 0 || i >= g_combo[g_open].count) return 1;
+    int which[ITEMS];
+    if (i < 0 || g_open < 0 || i >= rows_of(g_open, which)) return 1;
     if (e->type == HXU_EV_POINTER_DOWN) pick(g_open, i);
     else if (i != g_hot) { g_hot = i; hxu_invalidate(g_menu); }
     return 1;
@@ -559,7 +710,7 @@ static int root_events(hxu_surface *s, hxu_event *e) {
         e->target != g_combo[g_open].surface) close_menu();
     /* A press on a list or a button takes the keys from whoever had them. */
     if (e->type == HXU_EV_POINTER_UP && e->phase == HXU_PHASE_CAPTURE)
-        hxu_focus(hxu_flags(g_card) & HXU_HIDDEN ? lcd_surface(g_lcd) : g_card);
+        hxu_focus(hxu_flags(g_card) & HXU_HIDDEN ? shown_surface() : g_card);
     if (e->type == HXU_EV_CLOSE && g_state != OFF) {       /* the port is given back first */
         g_closing = true;
         if (g_state != ENDING) disconnect();
@@ -570,7 +721,9 @@ static int root_events(hxu_surface *s, hxu_event *e) {
         lcd_wake(g_lcd);
         if (now >= g_next_look) {
             static unsigned frames, bytes;
-            if (g_state == ON) {
+            if (g_state == ON && g_terminal) {
+                say(GOOD, g_kind);
+            } else if (g_state == ON) {
                 unsigned f = atomic_load(&g_frames), b = atomic_load(&g_bytes);
                 char     line[300];
                 if (f < frames) frames = bytes = 0;
@@ -589,23 +742,6 @@ static int root_events(hxu_surface *s, hxu_event *e) {
     return 0;
 }
 
-/* hxui names a printable key by what it types unshifted, so this is its place
- * on a US keyboard; on another layout, some keys land elsewhere. */
-static uint8_t usage_of(uint32_t key) {
-    static const char k_typed[] = "1234567890\r\x1B\b\t -=[]\\\x01;'`,./";
-    static const uint8_t k_moves[] = {                     /* from HXU_KEY_LEFT */
-        INPUT_KEY_LEFT, INPUT_KEY_RIGHT, INPUT_KEY_UP, INPUT_KEY_DOWN, INPUT_KEY_HOME, INPUT_KEY_END,
-        INPUT_KEY_PAGE_UP, INPUT_KEY_PAGE_DOWN, INPUT_KEY_INSERT,
-        INPUT_KEY_LEFT_SHIFT, INPUT_KEY_LEFT_CTRL, INPUT_KEY_LEFT_ALT, INPUT_KEY_LEFT_GUI,
-    };
-    if (key >= 'a' && key <= 'z') return (uint8_t)(INPUT_KEY_A + (key - 'a'));
-    if (key == HXU_KEY_DELETE) return INPUT_KEY_DELETE;
-    if (key >= HXU_KEY_LEFT && key <= HXU_KEY_SUPER) return k_moves[key - HXU_KEY_LEFT];
-    if (key >= HXU_KEY_F1 && key < HXU_KEY_F1 + 12) return (uint8_t)(INPUT_KEY_F1 + (key - HXU_KEY_F1));
-    const char *at = key && key < 128 ? strchr(k_typed, (int)key) : NULL;
-    return at ? (uint8_t)(INPUT_KEY_1 + (at - k_typed)) : 0;
-}
-
 static void give_key(uint8_t usage, bool down) {
     if (((g_held[usage / 8] >> (usage % 8)) & 1) == down) return;
     g_held[usage / 8] ^= (uint8_t)(1u << (usage % 8));
@@ -622,14 +758,17 @@ static int own_key(const hxu_key *k) {
     case HXU_KEY_UP: {
         if (g_state != OFF) return 1;
         if (g_open < 0) { open_menu(c); return 1; }
-        int step = k->key == HXU_KEY_DOWN ? 1 : -1, to = g_hot < 0 && step < 0 ? g_combo[c].count - 1 : g_hot + step;
-        if (to >= 0 && to < g_combo[c].count) g_hot = to;
+        int which[ITEMS], n = rows_of(c, which);
+        int step = k->key == HXU_KEY_DOWN ? 1 : -1, to = g_hot < 0 && step < 0 ? n - 1 : g_hot + step;
+        if (to >= 0 && to < n) g_hot = to;
         hxu_invalidate(g_menu);
         return 1;
     }
+    case HXU_KEY_LEFT:   pick_mode(false); return 1;
+    case HXU_KEY_RIGHT:  pick_mode(true); return 1;
     case HXU_KEY_ENTER:  if (g_open >= 0) pick(g_open, g_hot); else press_button(); return 1;
     case HXU_KEY_ESCAPE: close_menu(); return 1;
-    case HXU_KEY_TAB:    if (g_open >= 0) open_menu((g_open + 1) % COMBOS); return 1;
+    case HXU_KEY_TAB:    if (g_open >= 0) open_menu(is_terminal() ? PORT : (g_open + 1) % COMBOS); return 1;
     default:             return 0;
     }
 }
@@ -669,28 +808,43 @@ static int on_key(const hxu_key *k, bool down) {
 
 /* ---- */
 
-static bool load_font(void) {
-    static const char *const k_paths[] = {
+/* The first of them that's there; the one that the environment names goes first. */
+static hxu_font *load_font(const char *variable, const char *const *paths, int count) {
+    for (int i = -1; i < count; i++) {
+        const char *path = i < 0 ? getenv(variable) : paths[i];
+        hxu_font   *font = NULL;
+        FILE       *f = path ? fopen(path, "rb") : NULL;
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long  n = ftell(f);
+        void *bytes = n > 0 ? malloc((size_t)n) : NULL;    /* the font's as long as it lives */
+        rewind(f);
+        if (bytes && fread(bytes, 1, (size_t)n, f) == (size_t)n) font = hxu_font_new(g_ui, bytes, (size_t)n, 0);
+        fclose(f);
+        if (font) return font;
+        free(bytes);
+    }
+    return NULL;
+}
+
+static bool load_fonts(void) {
+    static const char *const k_text[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/tahoma.ttf",
     };
-    for (int i = -1; i < (int)(sizeof k_paths / sizeof k_paths[0]); i++) {
-        const char *path = i < 0 ? getenv("MGLCD_FONT") : k_paths[i];
-        FILE *f = path ? fopen(path, "rb") : NULL;
-        if (!f) continue;
-        fseek(f, 0, SEEK_END);
-        long  n = ftell(f);
-        void *bytes = n > 0 ? malloc((size_t)n) : NULL;    /* the font's as long as it lives */
-        rewind(f);
-        if (bytes && fread(bytes, 1, (size_t)n, f) == (size_t)n) g_font = hxu_font_new(g_ui, bytes, (size_t)n, 0);
-        fclose(f);
-        if (g_font) return true;
-        free(bytes);
-    }
-    return false;
+    static const char *const k_mono[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/cour.ttf", "C:/Windows/Fonts/lucon.ttf",
+    };
+    g_font = load_font("MGCONSOLE_FONT", k_text, (int)(sizeof k_text / sizeof k_text[0]));
+    g_mono = load_font("MGCONSOLE_MONO", k_mono, (int)(sizeof k_mono / sizeof k_mono[0]));
+    return g_font && g_mono;
 }
 
 static bool shot(const char *path) {
@@ -708,11 +862,14 @@ static bool shot(const char *path) {
 }
 
 static void usage(void) {
-    fputs("usage: mglcd [options] [program]\n"
+    fputs("usage: mgconsole [options] [program]\n"
           "  A board's LCD and keyboard in this window, over its USB serial port. Pick\n"
           "  the port and press Open; the board says what LCD it has. Or:\n"
           "  --port=PORT    /dev/ttyACM1, COM5...: connects to it at once\n"
+          "  --terminal     a text terminal, with the mouse, instead of a screen. What a slow\n"
+          "                 port starts as, unless a screen is asked for here\n"
           "  --connect      connects at once to the port it would pick, a board's first\n"
+          "  --secure       only if it's encrypted, which it is once the board has paired\n"
           "  --size=WxH     another screen than the board's own; black and white, or\n"
           "  --color        in colour, or\n"
           "  --grey=BITS    in shades of grey, 1 to 8 bits of them\n"
@@ -754,7 +911,7 @@ static int add_screen(unsigned w, unsigned h, uint8_t format, unsigned grey) {
 int main(int argc, char **argv) {
     const char *port = NULL, *picture = NULL, *script = NULL, *program = NULL;
     unsigned    width = 0, height = 0, grey = 0, seconds = 0, cols = 0, rows = 0, glyphs = 8;
-    bool        color = false, at_once = false;
+    bool        color = false, at_once = false, terminal = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (sscanf(a, "--size=%ux%u", &width, &height) == 2) continue;
@@ -763,6 +920,8 @@ int main(int argc, char **argv) {
         if (sscanf(a, "--grey=%u", &grey) == 1 && grey >= 1 && grey <= 8) continue;
         if (!strcmp(a, "--color"))       { color = true; continue; }
         if (!strcmp(a, "--no-dots"))     { g_dots = false; continue; }
+        if (!strcmp(a, "--terminal"))    { terminal = true; continue; }
+        if (!strcmp(a, "--secure"))      { g_secure_only = true; continue; }
         if (!strcmp(a, "--connect"))     { at_once = true; continue; }
         if (!strcmp(a, "--uk"))          { g_layout = &input_layout_uk; continue; }
         if (!strncmp(a, "--port=", 7))   { port = a + 7; at_once = true; continue; }
@@ -775,27 +934,32 @@ int main(int argc, char **argv) {
     if (program) g_combo[PROGRAM].picked = add_program(program);
     if (cols || rows) {
         if (!cols || !rows || cols > TEXT_LCD_COLS || cols * rows > TEXT_LCD_CELLS || glyphs > TEXT_LCD_GLYPHS) {
-            fprintf(stderr, "mglcd: no character LCD of %ux%u: 1x1 to 80x4, with up to 16 characters to draw\n", cols, rows);
+            fprintf(stderr, "mgconsole: no character LCD of %ux%u: 1x1 to 80x4, with up to 16 characters to draw\n", cols, rows);
             return 2;
         }
         g_combo[SCREEN].picked = add_screen(cols, rows, LINK_TEXT, glyphs);
     } else if (width || color || grey) {
         if (!width) { width = 320; height = 240; }
         if (width < 16 || height < 16 || width > 2048 || height > 2048 || (width + 31) / 32 * 32 * height > MOST) {
-            fprintf(stderr, "mglcd: no screen of %ux%u\n", width, height);
+            fprintf(stderr, "mgconsole: no screen of %ux%u\n", width, height);
             return 2;
         }
         g_combo[SCREEN].picked = add_screen(width, height, color || grey ? GFX_8BIT : GFX_1BIT, grey);
     }
 
+    g_want_terminal = terminal;
+    g_by_switch = at_once && !terminal && (cols || width || color || grey || program);
+    g_slow_display = g_by_switch;
+
     /* 96 dpi: a unit is a pixel, so the dots come out even. */
-    g_ui = hxu_open(&(hxu_desc){ .title = "mgLCD", .width = HXU_DP(1000), .height = HXU_DP(736 + STATUS),
+    g_ui = hxu_open(&(hxu_desc){ .title = "mgConsole", .width = HXU_DP(1000), .height = HXU_DP(736 + STATUS),
                                  .background = HXU_RGB(28, 28, 32), .dpi = 96.0f });
-    if (!g_ui) { fputs("mglcd: no window: is there a display?\n", stderr); return 1; }
-    if (!load_font()) { fputs("mglcd: no font found: MGLCD_FONT can name a .ttf\n", stderr); return 1; }
+    if (!g_ui) { fputs("mgconsole: no window: is there a display?\n", stderr); return 1; }
+    if (!load_fonts()) { fputs("mgconsole: no font found: MGCONSOLE_FONT and MGCONSOLE_MONO can name a .ttf each\n", stderr); return 1; }
     hxu_surface *root = hxu_root(g_ui);
     hxu_set_handler(root, root_events);
     g_lcd = lcd_new(root, HXU_STRETCH, 0, 0, 0, HXU_DP(-STATUS), on_key, let_go);
+    g_console = g_mono ? console_new(root, HXU_STRETCH, 0, 0, 0, HXU_DP(-STATUS), g_mono) : NULL;
     g_card = hxu_surface_new(root, &(hxu_surface_desc){
         .name = "card", .anchor = HXU_PIN(0.5, 0.4), .l = HXU_DP(-CARD_W / 2), .t = HXU_DP(-CARD_H / 2), .r = HXU_DP(CARD_W / 2),
         .b = HXU_DP(CARD_H / 2), .flags = HXU_FOCUSABLE, .draw = draw_card, .on = card_events });
@@ -805,8 +969,11 @@ int main(int argc, char **argv) {
             .name = c->name, .anchor = HXU_PIN(0, 0), .l = HXU_DP(FIELD), .t = HXU_DP(c->y),
             .r = HXU_DP(CARD_W - 20), .b = HXU_DP(c->y + 30), .draw = draw_combo, .on = combo_events, .user = c });
     }
+    g_mode = hxu_surface_new(g_card, &(hxu_surface_desc){
+        .name = "mode", .anchor = HXU_PIN(0, 0), .l = HXU_DP(FIELD), .t = HXU_DP(MODE_Y), .r = HXU_DP(FIELD + 220), .b = HXU_DP(MODE_Y + 30),
+        .draw = draw_mode, .on = mode_events });
     g_button = hxu_surface_new(g_card, &(hxu_surface_desc){
-        .name = "open", .anchor = HXU_PIN(0, 0), .l = HXU_DP(CARD_W - 140), .t = HXU_DP(186), .r = HXU_DP(CARD_W - 20), .b = HXU_DP(216),
+        .name = "open", .anchor = HXU_PIN(0, 0), .l = HXU_DP(CARD_W - 140), .t = HXU_DP(226), .r = HXU_DP(CARD_W - 20), .b = HXU_DP(256),
         .draw = draw_button, .on = button_events });
     g_status = hxu_surface_new(root, &(hxu_surface_desc){
         .name = "status", .anchor = HXU_STRETCH_H(1), .t = HXU_DP(-STATUS), .draw = draw_status, .flags = HXU_PASS });
@@ -815,7 +982,7 @@ int main(int argc, char **argv) {
         .draw = draw_button, .on = button_events });
     g_menu = hxu_surface_new(root, &(hxu_surface_desc){
         .name = "list", .anchor = HXU_PIN(0, 0), .flags = HXU_HIDDEN, .draw = draw_menu, .on = menu_events });
-    if (!g_lcd || !g_card || !g_leave || !g_button || !g_status || !g_menu) { fputs("mglcd: no memory\n", stderr); return 1; }
+    if (!g_lcd || !g_console || !g_card || !g_mode || !g_leave || !g_button || !g_status || !g_menu) { fputs("mgconsole: no memory\n", stderr); return 1; }
     say(PLAIN, "Pick a port and press Open.");
     state(OFF);
 
@@ -838,7 +1005,7 @@ int main(int argc, char **argv) {
         static char text_[16384];
         FILE *f = fopen(script, "rb");
         if (f) { text_[fread(text_, 1, sizeof text_ - 1, f)] = 0; fclose(f); }
-        if (!f || hxu_replay_ex(g_ui, text_, HXU_REPLAY_REALTIME) != 0) { fprintf(stderr, "mglcd: %s: no script\n", script); return 2; }
+        if (!f || hxu_replay_ex(g_ui, text_, HXU_REPLAY_REALTIME) != 0) { fprintf(stderr, "mgconsole: %s: no script\n", script); return 2; }
     }
     host_platform_install_stop_handler();
     uint32_t start = host_platform_monotonic_ms(NULL);
@@ -849,7 +1016,7 @@ int main(int argc, char **argv) {
         if (seconds) host_platform_sleep_ms(1);
         if (over || !((seconds && host_platform_monotonic_ms(NULL) - start >= seconds * 1000u) || host_platform_stop_requested())) continue;
         over = true;
-        if (picture && !shot(picture)) fprintf(stderr, "mglcd: can't write %s\n", picture);
+        if (picture && !shot(picture)) fprintf(stderr, "mgconsole: can't write %s\n", picture);
         printf("%s\n%u frames\n", g_says, frames);
         if (g_state == OFF) break;
         g_closing = true;
@@ -857,6 +1024,7 @@ int main(int argc, char **argv) {
     }
     if (g_state != OFF) { atomic_store(&g_stop, true); pthread_join(g_thread, NULL); }
     lcd_free(g_lcd);
+    console_free(g_console);
     hxu_close(g_ui);
     return seconds ? g_result : 0;
 }

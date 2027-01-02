@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/get-hxui.sh [DIR] -- hxui's pinned release packages, for Linux and Windows,
 # into DIR (default: deps): DIR/hxui-linux-x86_64/ and DIR/hxui-windows-x86_64/,
-# each checked against the release's hxui-sha256.txt. mglcd.hxproj links them.
+# each checked against the release's hxui-sha256.txt. mgconsole.hxproj links them.
 #
 # HXUI_VERSION picks the release (default below).
 set -euo pipefail

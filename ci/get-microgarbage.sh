@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/get-microgarbage.sh [DIR] -- Microgarbage OS's pinned release packages,
 # for Linux and Windows, into DIR (default: deps): DIR/microgarbage-linux-x86_64/
-# and DIR/microgarbage-windows-x86_64/, checked against the SHA-256s below. mgLCD takes the link's protocol from
+# and DIR/microgarbage-windows-x86_64/, checked against the SHA-256s below. mgConsole takes the link's protocol from
 # them, gfx/display_link.h, and the display it draws on: the same code that
 # the board runs.
 #
@@ -38,6 +38,6 @@ else
     tar xzf "$tmp/microgarbage-linux-x86_64.tar.gz" -C "$dir" --overwrite
     unzip -qo "$tmp/microgarbage-windows-x86_64.zip" -d "$dir"
 fi
-grep -q LINK_TEXT_WELCOME "$dir/microgarbage-linux-x86_64/include/gfx/display_link.h" 2>/dev/null ||
-    { echo "Microgarbage OS $ver is too old for mgLCD: it has no character LCDs" >&2; exit 1; }
+test -f "$dir/microgarbage-linux-x86_64/include/secure/secure_link.h" ||
+    { echo "Microgarbage OS $ver is too old for mgConsole: it has no secure channel" >&2; exit 1; }
 echo "Microgarbage OS $ver in $dir"

@@ -5,8 +5,8 @@
  *  with a gap between them, as big as fits. The window's thread owns it;
  *  another thread draws on the Display. Public domain (CC0). No warranty.
  * ============================================================ */
-#ifndef MGLCD_LCD_H
-#define MGLCD_LCD_H
+#ifndef MGCONSOLE_LCD_H
+#define MGCONSOLE_LCD_H
 
 #include "gfx/display.h"
 #include "hxui.h"
@@ -31,4 +31,4 @@ void lcd_wake(Lcd *w);
 void lcd_dots(Lcd *w, bool on);                /* a gap between them; on unless told */
 void lcd_toggle_changed(Lcd *w);               /* outlines what each frame changed */
 
-#endif /* MGLCD_LCD_H */
+#endif /* MGCONSOLE_LCD_H */

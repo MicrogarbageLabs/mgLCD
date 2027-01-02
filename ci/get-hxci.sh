@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/get-hxci.sh [DIR] -- hxci's pinned release, as source, into DIR (default:
 # deps/hxci). The tests need its header, DIR/include/hxtests.h, which
-# mglcd.hxproj puts on the include path. hxci's releases have no packages
+# mgconsole.hxproj puts on the include path. hxci's releases have no packages
 # yet (as of v0.8), so this takes the release tag's source archive; when they
 # have one, this fetches that instead. hxide test needs only the header.
 #

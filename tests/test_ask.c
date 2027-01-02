@@ -9,7 +9,7 @@ HXTEST(an_answer_in_words) {
     char     text[120];
     LinkPort p = { .fast = true, .screen = true, .bits_per_second = 12000000, .name = "usb1", .board = "Nucleo" };
     port_describe(&p, text, sizeof text);
-    HXCHECK(strcmp("usb1 on the Nucleo: fast (USB), 12 Mbit/s, has the screen", text) == 0);
+    HXCHECK(strcmp("usb1 on the Nucleo: fast (USB), 12 Mbit/s, can be a screen", text) == 0);
     p = (LinkPort){ .bits_per_second = 115200, .name = "uart", .board = "Nucleo" };
     port_describe(&p, text, sizeof text);
     HXCHECK(strcmp("uart on the Nucleo: slow (UART), 115200 bits/s", text) == 0);
@@ -54,7 +54,7 @@ static AskResult ask(int deaf, LinkPort *port, int *queries) {
     Serial *s = serial_open(ptsname(b.fd));
     HXREQUIRE(s != NULL);
     HXREQUIRE(pthread_create(&t, NULL, board, &b) == 0);
-    AskResult r = port_ask(s, port, NULL);
+    AskResult r = port_ask(s, port, NULL, NULL);
     b.stop = 1;
     pthread_join(t, NULL);
     serial_close(s);

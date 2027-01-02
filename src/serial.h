@@ -2,8 +2,8 @@
  *  serial.h — the PC's serial ports: which there are, and bytes through
  *  one. Linux and Windows. Public domain (CC0). No warranty.
  * ============================================================ */
-#ifndef MGLCD_SERIAL_H
-#define MGLCD_SERIAL_H
+#ifndef MGCONSOLE_SERIAL_H
+#define MGCONSOLE_SERIAL_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -49,4 +49,4 @@ int  serial_read(Serial *s, void *buf, size_t max);
 bool serial_write(Serial *s, const void *data, size_t bytes);
 void serial_close(Serial *s);
 
-#endif /* MGLCD_SERIAL_H */
+#endif /* MGCONSOLE_SERIAL_H */

@@ -34,7 +34,7 @@ HXTEST(a_port_is_described) {
 #ifndef _WIN32
 #include <unistd.h>
 
-static char g_root[] = "/tmp/mglcd-sys-XXXXXX";
+static char g_root[] = "/tmp/mgconsole-sys-XXXXXX";
 
 static void run(const char *format, const char *a, const char *b) {
     char command[700];

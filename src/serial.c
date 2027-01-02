@@ -325,7 +325,7 @@ Serial *serial_open(const char *port) {
     t.c_cc[VTIME] = 0;
     cfsetspeed(&t, B115200);
     Serial *s = malloc(sizeof *s);
-    if (!s || tcsetattr(fd, TCSAFLUSH, &t) != 0) {
+    if (!s || tcsetattr(fd, TCSANOW, &t) != 0) {
         set(g_error, sizeof g_error, "it can't be set up");
         free(s);
         close(fd);
